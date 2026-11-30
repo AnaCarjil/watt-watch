@@ -1,0 +1,49 @@
+services:
+  mqtt:
+    image: eclipse-mosquitto:2
+    container_name: wattwatch-mqtt
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:1883:1883"
+      - "127.0.0.1:9001:9001"
+
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/passwd:/mosquitto/config/passwd:ro
+      - ./mosquitto/acl:/mosquitto/config/acl:ro
+      - mqtt_data:/mosquitto/data
+
+  simulator:
+    build:
+      context: ./simulator
+      dockerfile: Dockerfile
+
+    container_name: wattwatch-simulator
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    depends_on:
+      - mqtt
+
+  web:
+    build:
+      context: ./mobile_app
+      dockerfile: Dockerfile
+      args:
+        HOME_ID: ${HOME_ID:?HOME_ID must be configured}
+
+    container_name: wattwatch-web
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:8080:80"
+
+    depends_on:
+      - mqtt
+      - simulator
+
+volumes:
+  mqtt_data:

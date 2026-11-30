@@ -6,3 +6,17 @@ mobile_app/build/
 
 # macOS system files
 .DS_Store
+
+# Environment configuration
+.env
+.env.*
+!.env.example
+
+# Python generated files
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Local broker credentials
+mosquitto/passwd

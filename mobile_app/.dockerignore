@@ -1,0 +1,14 @@
+.dart_tool/
+build/
+.git/
+.idea/
+.vscode/
+.DS_Store
+.flutter-plugins
+.flutter-plugins-dependencies
+.env
+android/
+ios/
+macos/
+windows/
+linux/
