@@ -29,7 +29,7 @@ class MyApp extends StatelessWidget {
   }
 }
 
-// Model for a household device
+// Household device model
 class Device {
   final String id;
   final String name;
@@ -47,7 +47,58 @@ class Device {
   });
 }
 
-// Main dashboard
+// Input validation functions
+class InputValidator {
+  static bool isValidUuid(dynamic value) {
+    if (value is! String) return false;
+
+    return RegExp(
+      r'^[0-9a-fA-F]{8}-'
+      r'[0-9a-fA-F]{4}-'
+      r'[0-9a-fA-F]{4}-'
+      r'[0-9a-fA-F]{4}-'
+      r'[0-9a-fA-F]{12}$',
+    ).hasMatch(value);
+  }
+
+  static bool isValidPower(dynamic value) {
+    return value is num && value.isFinite && value >= 0;
+  }
+
+  static bool isValidState(dynamic value) {
+    return value == 'on' || value == 'off' || value == 'offline';
+  }
+
+  static bool isValidTimestamp(dynamic value) {
+    if (value is! String) return false;
+
+    return DateTime.tryParse(value) != null;
+  }
+
+  static bool isValidUsername(String username) {
+    return RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(username);
+  }
+
+  static bool isValidPassword(String password) {
+    return password.isNotEmpty && password.length <= 256;
+  }
+
+  static double calculateTotalPower(List<Device> devices) {
+    return devices.fold(0.0, (total, device) {
+      if (device.status == 'on' && isValidPower(device.watts)) {
+        return total + device.watts!;
+      }
+
+      return total;
+    });
+  }
+
+  static int countActiveDevices(List<Device> devices) {
+    return devices.where((device) => device.status == 'on').length;
+  }
+}
+
+// Main application page
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
 
@@ -56,22 +107,28 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
-  bool isConnected = false;
-
-  // Home ID is supplied when launching Flutter
   final String homeId = const String.fromEnvironment('HOME_ID');
 
+  final usernameController = TextEditingController(text: 'dashboard');
+
+  final passwordController = TextEditingController();
+
+  final formKey = GlobalKey<FormState>();
+
   MqttBrowserClient? client;
-
-  String connectionMessage = 'Connecting to MQTT...';
-
-  // Pending commands and timeout timers
-  final Map<String, String> pendingCommands = {};
-  final Map<String, Timer> commandTimers = {};
-
   StreamSubscription? mqttSubscription;
 
-  // Household devices
+  bool isConnected = false;
+  bool isConnecting = false;
+  bool showPassword = false;
+
+  String connectionMessage = 'Not connected';
+  String? loginError;
+
+  final Map<String, String> pendingCommands = {};
+  final Map<String, String> pendingActions = {};
+  final Map<String, Timer> commandTimers = {};
+
   final List<Device> devices = [
     Device(id: 'dev-fridge-01', name: 'Fridge', icon: Icons.kitchen),
     Device(id: 'dev-kettle-02', name: 'Kettle', icon: Icons.coffee),
@@ -84,37 +141,37 @@ class _DashboardPageState extends State<DashboardPage> {
     Device(id: 'dev-laptop-05', name: 'Laptop Charger', icon: Icons.laptop_mac),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-    connectMQTT();
-  }
-
-  // Connect to MQTT broker
+  // Authenticate and connect to MQTT
   Future<void> connectMQTT() async {
-    if (homeId.isEmpty) {
-      setState(() {
-        connectionMessage = 'Missing simulator Home ID';
-      });
+    if (isConnecting || isConnected) return;
 
-      debugPrint(
-        'Missing Home ID. Launch Flutter with '
-        '--dart-define=HOME_ID=YOUR_HOME_ID',
-      );
-
+    if (!(formKey.currentState?.validate() ?? false)) {
       return;
     }
 
+    if (!InputValidator.isValidUuid(homeId)) {
+      setState(() {
+        loginError = 'Invalid or missing Home ID.';
+      });
+      return;
+    }
+
+    final username = usernameController.text.trim();
+    final password = passwordController.text;
+
+    setState(() {
+      isConnecting = true;
+      loginError = null;
+      connectionMessage = 'Connecting to MQTT...';
+    });
+
     final clientId = 'wattwatch-${const Uuid().v4()}';
 
-    final mqttClient = MqttBrowserClient(
-      'ws://broker.hivemq.com/mqtt',
-      clientId,
-    );
+    final mqttClient = MqttBrowserClient('ws://localhost/mqtt', clientId);
 
     client = mqttClient;
 
-    mqttClient.port = 8000;
+    mqttClient.port = 9001;
     mqttClient.keepAlivePeriod = 20;
     mqttClient.logging(on: false);
     mqttClient.setProtocolV311();
@@ -125,82 +182,95 @@ class _DashboardPageState extends State<DashboardPage> {
         .startClean();
 
     mqttClient.onDisconnected = () {
-      if (mounted) {
-        setState(() {
-          isConnected = false;
-          connectionMessage = 'Connection lost';
-        });
-      }
+      if (!mounted || client != mqttClient) return;
+
+      if (isConnecting) return;
+
+      clearPendingCommands();
+      resetDevices();
+
+      setState(() {
+        isConnected = false;
+        connectionMessage = 'Connection lost';
+        loginError = 'Connection lost. Please connect again.';
+      });
     };
 
     try {
-      await mqttClient.connect();
+      // Credentials are supplied at runtime
+      await mqttClient.connect(username, password);
 
-      if (mqttClient.connectionStatus?.state == MqttConnectionState.connected) {
-        if (!mounted) {
-          mqttClient.disconnect();
-          return;
-        }
-
-        setState(() {
-          isConnected = true;
-          connectionMessage = 'Connected to MQTT';
-        });
-
-        // Listen for incoming MQTT messages
-        mqttSubscription = mqttClient.updates!.listen((messages) {
-          for (final message in messages) {
-            final received = message.payload as MqttPublishMessage;
-
-            final payload = MqttPublishPayload.bytesToStringAsString(
-              received.payload.message,
-            );
-
-            handleMessage(message.topic, payload);
-          }
-        });
-
-        // Subscribe to device power readings
-        mqttClient.subscribe('wattwatch/$homeId/+/power', MqttQos.atMostOnce);
-
-        // Subscribe to device status updates
-        mqttClient.subscribe('wattwatch/$homeId/+/status', MqttQos.atMostOnce);
-
-        // Subscribe to command acknowledgments
-        mqttClient.subscribe('wattwatch/$homeId/+/ack', MqttQos.atMostOnce);
-
-        debugPrint('Connected to MQTT successfully');
-        debugPrint('Home ID: $homeId');
-      } else {
+      if (!mounted || client != mqttClient) {
         mqttClient.disconnect();
-
-        if (mounted) {
-          setState(() {
-            isConnected = false;
-            connectionMessage = 'Unable to connect to MQTT';
-          });
-        }
+        return;
       }
-    } catch (e) {
-      debugPrint('MQTT connection error: $e');
 
+      if (mqttClient.connectionStatus?.state != MqttConnectionState.connected) {
+        throw StateError('MQTT connection rejected');
+      }
+
+      mqttSubscription = mqttClient.updates!.listen((messages) {
+        for (final message in messages) {
+          if (message.payload is! MqttPublishMessage) {
+            continue;
+          }
+
+          final received = message.payload as MqttPublishMessage;
+
+          final payload = MqttPublishPayload.bytesToStringAsString(
+            received.payload.message,
+          );
+
+          handleMessage(message.topic, payload);
+        }
+      });
+
+      mqttClient.subscribe('wattwatch/$homeId/+/power', MqttQos.atMostOnce);
+
+      mqttClient.subscribe('wattwatch/$homeId/+/status', MqttQos.atMostOnce);
+
+      mqttClient.subscribe('wattwatch/$homeId/+/ack', MqttQos.atMostOnce);
+
+      passwordController.clear();
+
+      setState(() {
+        isConnected = true;
+        isConnecting = false;
+        loginError = null;
+        connectionMessage = 'Connected to MQTT';
+      });
+
+      debugPrint('MQTT authentication successful');
+    } catch (_) {
+      mqttClient.onDisconnected = null;
       mqttClient.disconnect();
 
-      if (mounted) {
-        setState(() {
-          isConnected = false;
-          connectionMessage = 'Unable to connect to MQTT';
-        });
-      }
+      if (!mounted || client != mqttClient) return;
+
+      client = null;
+
+      mqttSubscription?.cancel();
+      mqttSubscription = null;
+
+      setState(() {
+        isConnected = false;
+        isConnecting = false;
+        connectionMessage = 'Connection failed';
+        loginError =
+            'Connection failed. Check your credentials '
+            'and whether the MQTT broker is running.';
+      });
     }
   }
 
-  // Process incoming MQTT messages
+  // Process and validate incoming MQTT messages
   void handleMessage(String topic, String payload) {
+    if (!mounted) return;
+
     final parts = topic.split('/');
 
-    // Ignore invalid topics and other households
     if (parts.length != 4 || parts[0] != 'wattwatch' || parts[1] != homeId) {
+      debugPrint('Rejected invalid MQTT topic');
       return;
     }
 
@@ -209,62 +279,116 @@ class _DashboardPageState extends State<DashboardPage> {
 
     final index = devices.indexWhere((device) => device.id == deviceId);
 
-    if (index == -1 || !mounted) return;
+    if (index == -1) {
+      debugPrint('Rejected unknown device');
+      return;
+    }
+
+    if (payload.length > 4096) {
+      debugPrint('Rejected oversized MQTT payload');
+      return;
+    }
 
     try {
-      final data = jsonDecode(payload);
+      final decoded = jsonDecode(payload);
+
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Expected JSON object');
+      }
+
+      final data = decoded;
       final device = devices[index];
 
-      setState(() {
-        // Update power consumption
-        if (messageType == 'power') {
+      if (!InputValidator.isValidTimestamp(data['ts'])) {
+        throw const FormatException('Invalid timestamp');
+      }
+
+      // Validate power readings
+      if (messageType == 'power') {
+        if (!InputValidator.isValidPower(data['watts'])) {
+          throw const FormatException('Invalid power reading');
+        }
+
+        setState(() {
           device.watts = (data['watts'] as num).toDouble();
+        });
+      }
+      // Validate device status
+      else if (messageType == 'status') {
+        if (!InputValidator.isValidState(data['state'])) {
+          throw const FormatException('Invalid device state');
         }
 
-        // Update device status
-        if (messageType == 'status') {
-          if (!pendingCommands.containsKey(deviceId)) {
+        setState(() {
+          if (!pendingCommands.containsKey(deviceId) ||
+              data['state'] == 'offline') {
             device.status = data['state'] as String;
-          }
-        }
-
-        // Process command acknowledgment
-        if (messageType == 'ack') {
-          if (pendingCommands.containsKey(deviceId) &&
-              pendingCommands[deviceId] == data['cmdId']) {
-            final confirmedState = data['state'];
-
-            if (confirmedState != 'on' && confirmedState != 'off') {
-              return;
-            }
-
-            commandTimers.remove(deviceId)?.cancel();
-            pendingCommands.remove(deviceId);
-
-            device.status = confirmedState as String;
 
             if (device.status == 'off') {
               device.watts = 0.0;
             }
 
-            debugPrint(
-              'Command confirmed: '
-              '${device.name} ${device.status}',
-            );
+            if (device.status == 'offline') {
+              device.watts = null;
+              commandTimers.remove(deviceId)?.cancel();
+              pendingCommands.remove(deviceId);
+              pendingActions.remove(deviceId);
+            }
           }
+        });
+      }
+      // Validate command acknowledgments
+      else if (messageType == 'ack') {
+        final commandId = data['cmdId'];
+        final state = data['state'];
+
+        if (!InputValidator.isValidUuid(commandId)) {
+          throw const FormatException('Invalid command acknowledgment ID');
         }
-      });
-    } catch (e) {
-      debugPrint('Invalid MQTT message: $e');
+
+        if (state != 'on' && state != 'off') {
+          throw const FormatException('Invalid acknowledgment state');
+        }
+
+        if (!pendingCommands.containsKey(deviceId) ||
+            pendingCommands[deviceId] != commandId ||
+            pendingActions[deviceId] != state) {
+          debugPrint('Ignored unmatched acknowledgment');
+          return;
+        }
+
+        commandTimers.remove(deviceId)?.cancel();
+
+        setState(() {
+          pendingCommands.remove(deviceId);
+          pendingActions.remove(deviceId);
+
+          device.status = state as String;
+
+          if (device.status == 'off') {
+            device.watts = 0.0;
+          }
+        });
+
+        debugPrint(
+          'Command confirmed: '
+          '${device.name} ${device.status}',
+        );
+      } else {
+        debugPrint('Rejected unknown message type');
+      }
+    } catch (_) {
+      debugPrint('Rejected invalid MQTT payload');
     }
   }
 
-  // Send an on/off command to the simulator
+  // Send an authenticated remote command
   void sendCommand(Device device, bool turnOn) {
     final mqttClient = client;
 
     if (!isConnected ||
         mqttClient == null ||
+        device.status == 'offline' ||
         pendingCommands.containsKey(device.id)) {
       return;
     }
@@ -279,14 +403,15 @@ class _DashboardPageState extends State<DashboardPage> {
 
     setState(() {
       pendingCommands[device.id] = commandId;
+      pendingActions[device.id] = action;
     });
 
-    // Wait a maximum of five seconds for confirmation
     commandTimers[device.id] = Timer(const Duration(seconds: 5), () {
       if (!mounted) return;
 
       setState(() {
         pendingCommands.remove(device.id);
+        pendingActions.remove(device.id);
         commandTimers.remove(device.id);
       });
 
@@ -298,16 +423,17 @@ class _DashboardPageState extends State<DashboardPage> {
     try {
       mqttClient.publishMessage(
         'wattwatch/$homeId/${device.id}/cmd',
-        MqttQos.atMostOnce,
+        MqttQos.atLeastOnce,
         builder.payload!,
       );
 
       debugPrint('Command sent: ${device.name} $action');
-    } catch (e) {
+    } catch (_) {
       commandTimers.remove(device.id)?.cancel();
 
       setState(() {
         pendingCommands.remove(device.id);
+        pendingActions.remove(device.id);
       });
 
       ScaffoldMessenger.of(
@@ -316,43 +442,277 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
-  // Calculate total household power
+  // Remove outstanding commands
+  void clearPendingCommands() {
+    for (final timer in commandTimers.values) {
+      timer.cancel();
+    }
+
+    commandTimers.clear();
+    pendingCommands.clear();
+    pendingActions.clear();
+  }
+
+  // Reset dashboard data
+  void resetDevices() {
+    for (final device in devices) {
+      device.watts = null;
+      device.status = 'Waiting for data';
+    }
+  }
+
+  // Disconnect from MQTT
+  void disconnectMQTT() {
+    clearPendingCommands();
+
+    mqttSubscription?.cancel();
+    mqttSubscription = null;
+
+    final mqttClient = client;
+    client = null;
+
+    mqttClient?.onDisconnected = null;
+    mqttClient?.disconnect();
+
+    passwordController.clear();
+    resetDevices();
+
+    setState(() {
+      isConnected = false;
+      isConnecting = false;
+      connectionMessage = 'Not connected';
+      loginError = null;
+    });
+  }
+
+  // Dashboard calculations
   double get totalPower {
-    return devices.fold(
-      0.0,
-      (total, device) =>
-          total + (device.status == 'on' ? (device.watts ?? 0) : 0),
-    );
+    return InputValidator.calculateTotalPower(devices);
   }
 
-  // Count active devices
   int get activeDevices {
-    return devices.where((device) => device.status == 'on').length;
+    return InputValidator.countActiveDevices(devices);
   }
 
-  // Check whether readings have been received
   bool get hasReadings {
     return devices.any((device) => device.watts != null);
   }
 
-  // Clean up resources
   @override
   void dispose() {
-    for (final timer in commandTimers.values) {
-      timer.cancel();
-    }
+    clearPendingCommands();
 
     mqttSubscription?.cancel();
 
     client?.onDisconnected = null;
     client?.disconnect();
 
+    usernameController.dispose();
+    passwordController.dispose();
+
     super.dispose();
   }
 
-  // Build the main dashboard interface
+  // Select login screen or dashboard
   @override
   Widget build(BuildContext context) {
+    if (!isConnected) {
+      return buildLoginScreen();
+    }
+
+    return buildDashboard();
+  }
+
+  // MQTT authentication screen
+  Widget buildLoginScreen() {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.green.shade800,
+        foregroundColor: Colors.white,
+        title: const Text('WattWatch'),
+      ),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Card(
+              color: Colors.white,
+              elevation: 3,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(30),
+                child: Form(
+                  key: formKey,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Icon(Icons.bolt, size: 70, color: Colors.green.shade800),
+
+                      const SizedBox(height: 12),
+
+                      Text(
+                        'WattWatch',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 32,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.green.shade800,
+                        ),
+                      ),
+
+                      const SizedBox(height: 8),
+
+                      const Text(
+                        'Household Energy Tracker',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.grey),
+                      ),
+
+                      const SizedBox(height: 30),
+
+                      const Text(
+                        'Connect to WattWatch',
+                        style: TextStyle(
+                          fontSize: 21,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+
+                      const SizedBox(height: 20),
+
+                      TextFormField(
+                        controller: usernameController,
+                        enabled: !isConnecting,
+                        decoration: const InputDecoration(
+                          labelText: 'MQTT Username',
+                          prefixIcon: Icon(Icons.person),
+                          border: OutlineInputBorder(),
+                        ),
+                        validator: (value) {
+                          if (!InputValidator.isValidUsername(
+                            value?.trim() ?? '',
+                          )) {
+                            return 'Enter a valid username';
+                          }
+
+                          return null;
+                        },
+                      ),
+
+                      const SizedBox(height: 16),
+
+                      TextFormField(
+                        controller: passwordController,
+                        obscureText: !showPassword,
+                        enabled: !isConnecting,
+                        decoration: InputDecoration(
+                          labelText: 'MQTT Password',
+                          prefixIcon: const Icon(Icons.lock),
+                          border: const OutlineInputBorder(),
+                          suffixIcon: IconButton(
+                            icon: Icon(
+                              showPassword
+                                  ? Icons.visibility_off
+                                  : Icons.visibility,
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                showPassword = !showPassword;
+                              });
+                            },
+                          ),
+                        ),
+                        validator: (value) {
+                          if (!InputValidator.isValidPassword(value ?? '')) {
+                            return 'Enter a valid password';
+                          }
+
+                          return null;
+                        },
+                        onFieldSubmitted: (_) {
+                          if (!isConnecting) {
+                            connectMQTT();
+                          }
+                        },
+                      ),
+
+                      if (loginError != null) ...[
+                        const SizedBox(height: 16),
+
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            loginError!,
+                            style: TextStyle(color: Colors.red.shade800),
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 24),
+
+                      FilledButton(
+                        onPressed: isConnecting ? null : connectMQTT,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.green.shade800,
+                          padding: const EdgeInsets.all(16),
+                        ),
+                        child: isConnecting
+                            ? const SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Text(
+                                'Connect',
+                                style: TextStyle(fontSize: 16),
+                              ),
+                      ),
+
+                      const SizedBox(height: 20),
+
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.verified_user,
+                            color: Colors.green.shade800,
+                            size: 18,
+                          ),
+                          const SizedBox(width: 8),
+                          const Flexible(
+                            child: Text(
+                              'MQTT authenticated access',
+                              style: TextStyle(
+                                color: Colors.grey,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Main dashboard
+  Widget buildDashboard() {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.green.shade800,
@@ -364,6 +724,14 @@ class _DashboardPageState extends State<DashboardPage> {
             Text('WattWatch', style: TextStyle(fontWeight: FontWeight.bold)),
           ],
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Disconnect',
+            onPressed: disconnectMQTT,
+            icon: const Icon(Icons.logout),
+          ),
+          const SizedBox(width: 10),
+        ],
       ),
       body: Center(
         child: ConstrainedBox(
@@ -385,41 +753,30 @@ class _DashboardPageState extends State<DashboardPage> {
 
               const SizedBox(height: 20),
 
-              // MQTT connection status
               Row(
                 children: [
-                  Icon(
-                    Icons.circle,
-                    size: 12,
-                    color: isConnected ? Colors.green : Colors.orange,
-                  ),
-
+                  const Icon(Icons.circle, size: 12, color: Colors.green),
                   const SizedBox(width: 8),
-
-                  Expanded(child: Text(connectionMessage)),
+                  Text(connectionMessage),
                 ],
               ),
 
-              // Missing Home ID warning
-              if (homeId.isEmpty) ...[
-                const SizedBox(height: 12),
+              const SizedBox(height: 8),
 
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.orange.shade100,
-                    borderRadius: BorderRadius.circular(10),
+              const Row(
+                children: [
+                  Icon(Icons.verified_user, color: Colors.green, size: 18),
+                  SizedBox(width: 8),
+                  Text(
+                    'Authenticated MQTT session',
+                    style: TextStyle(color: Colors.green, fontSize: 13),
                   ),
-                  child: const Text(
-                    'Start the simulator and launch Flutter '
-                    'with --dart-define=HOME_ID=YOUR_HOME_ID.',
-                  ),
-                ),
-              ],
+                ],
+              ),
 
               const SizedBox(height: 20),
 
-              // Total household consumption card
+              // Total household consumption
               Container(
                 padding: const EdgeInsets.all(24),
                 decoration: BoxDecoration(
@@ -450,9 +807,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     const SizedBox(height: 8),
 
                     Text(
-                      !isConnected && hasReadings
-                          ? 'Connection lost — last known values'
-                          : hasReadings
+                      hasReadings
                           ? '$activeDevices of '
                                 '${devices.length} devices active'
                           : 'Waiting for device readings',
@@ -471,7 +826,6 @@ class _DashboardPageState extends State<DashboardPage> {
 
               const SizedBox(height: 12),
 
-              // Display all device cards
               ...devices.map((device) => buildDeviceCard(device)),
             ],
           ),
@@ -480,16 +834,19 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  // Build an individual device card
+  // Individual appliance card
   Widget buildDeviceCard(Device device) {
-    final bool isOn = device.status == 'on';
+    final isOn = device.status == 'on';
 
-    final bool isPending = pendingCommands.containsKey(device.id);
+    final isOffline = device.status == 'offline';
 
-    final bool canControl =
+    final isPending = pendingCommands.containsKey(device.id);
+
+    final canControl =
         isConnected &&
-        (device.status == 'on' || device.status == 'off') &&
-        !isPending;
+        !isOffline &&
+        !isPending &&
+        (device.status == 'on' || device.status == 'off');
 
     return Card(
       color: Colors.white,
@@ -500,19 +857,21 @@ class _DashboardPageState extends State<DashboardPage> {
         padding: const EdgeInsets.all(16),
         child: Row(
           children: [
-            // Device icon
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: Colors.green.shade50,
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(device.icon, color: Colors.green.shade800, size: 28),
+              child: Icon(
+                device.icon,
+                color: isOffline ? Colors.grey : Colors.green.shade800,
+                size: 28,
+              ),
             ),
 
             const SizedBox(width: 16),
 
-            // Device information
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -528,13 +887,10 @@ class _DashboardPageState extends State<DashboardPage> {
                   const SizedBox(height: 5),
 
                   Text(
-                    device.watts == null
+                    device.watts == null || isOffline
                         ? '-- W'
                         : '${device.watts!.toStringAsFixed(1)} W',
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: isConnected ? Colors.black87 : Colors.grey,
-                    ),
+                    style: const TextStyle(fontSize: 16, color: Colors.black87),
                   ),
 
                   const SizedBox(height: 4),
@@ -542,6 +898,8 @@ class _DashboardPageState extends State<DashboardPage> {
                   Text(
                     isPending
                         ? 'Waiting for confirmation...'
+                        : isOffline
+                        ? 'Offline'
                         : device.status == 'on'
                         ? 'On'
                         : device.status == 'off'
@@ -550,7 +908,9 @@ class _DashboardPageState extends State<DashboardPage> {
                     style: TextStyle(
                       color: isPending
                           ? Colors.orange
-                          : isConnected && isOn
+                          : isOffline
+                          ? Colors.red
+                          : isOn
                           ? Colors.green
                           : Colors.grey,
                       fontSize: 13,
@@ -560,7 +920,6 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
 
-            // Loading indicator for pending commands
             if (isPending)
               const SizedBox(
                 width: 20,
@@ -570,7 +929,6 @@ class _DashboardPageState extends State<DashboardPage> {
 
             const SizedBox(width: 10),
 
-            // Remote on/off control
             Switch(
               value: isOn,
               onChanged: canControl

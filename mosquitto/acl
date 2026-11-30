@@ -1,0 +1,13 @@
+user simulator
+
+topic read wattwatch/11111111-2222-4333-8444-555555555555/+/cmd
+topic write wattwatch/11111111-2222-4333-8444-555555555555/+/power
+topic write wattwatch/11111111-2222-4333-8444-555555555555/+/status
+topic write wattwatch/11111111-2222-4333-8444-555555555555/+/ack
+
+user dashboard
+
+topic write wattwatch/11111111-2222-4333-8444-555555555555/+/cmd
+topic read wattwatch/11111111-2222-4333-8444-555555555555/+/power
+topic read wattwatch/11111111-2222-4333-8444-555555555555/+/status
+topic read wattwatch/11111111-2222-4333-8444-555555555555/+/ack
